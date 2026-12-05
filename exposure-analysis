@@ -20,36 +20,19 @@ from matplotlib.patches import Patch
 SCRIPT_DIR = Path(__file__).resolve().parent
 HAR_PROCESSOR_PATH = SCRIPT_DIR / "har_activity_probabilities_final.py"
 
-# True implements the manuscript assumption that the recorded activity states
-# are collectively exhaustive. False retains observed recording coverage.
 USE_NORMALIZED_ACTIVITY_PROFILES = True
 
 TARGET_HOUR = 15
 SMOOTH_CURVES = True
 
-# Figures can be generated all at once or selected by analysis name.
-#
-# Use ``"all"`` to generate every main-manuscript and supplement figure.
-# Use a set such as ``{"unique_exposed", "injury", "mitigation"}`` to
-# generate only those analyses. Use ``set()`` to generate no figures.
-# The complete list of valid names is defined in VALID_FIGURE_SELECTIONS
-# below and is printed at the end of a successful run.
 FIGURES_TO_GENERATE = "all"
 
-# This setting only controls whether generated figures open interactively.
-# Figures selected above are still saved when this value is False.
 SHOW_FIGURES = True
 SAVE_FORMATS = ("png", "pdf", "svg")
 PNG_DPI = 600
-
-# Shared dimensions for figures intended to occupy the full manuscript width.
-# Every full-width plotting function also accepts ``figure_size=...`` so one
-# figure can override this default without changing the others.
 FULL_WIDTH_FIGURE_SIZE = (6.6, 2.3)
 
 RESULTS_SUFFIX = "normalized" if USE_NORMALIZED_ACTIVITY_PROFILES else "observed"
-# This derived script writes to its own folders so running it does not replace
-# the tables or figures produced by the preserved source version.
 VERSION_TAG = "component_injury_potential"
 RESULTS_DIR = SCRIPT_DIR / (
     f"exposure_same_method_results_{RESULTS_SUFFIX}_{VERSION_TAG}"
@@ -60,8 +43,6 @@ FIGURE_DIR = SCRIPT_DIR / (
 MAIN_FIGURE_DIR = FIGURE_DIR / "main_manuscript"
 SUPPLEMENT_FIGURE_DIR = FIGURE_DIR / "supplement_backup"
 
-# Keys used by FIGURES_TO_GENERATE. The ``location_room_separate`` selection
-# exports both separate panels: timeLocExpRooms and espExpRateH.
 VALID_FIGURE_SELECTIONS = {
     # Main-manuscript figures
     "unique_exposed",
@@ -94,22 +75,14 @@ N_OCCUPANTS = 3
 N_ACTIVITIES = 10
 N_HOURS = 24
 HOURS = np.arange(N_HOURS, dtype=float)
-# Plotting-only time axis. The endpoint at t=24 repeats the t=0 value so
-# hourly profiles are displayed as a complete daily cycle. Model calculations
-# and saved hourly tables remain defined for the original 24 hours (0--23).
 PLOT_HOURS = np.arange(N_HOURS + 1, dtype=float)
 
-# Apartment area used in the manuscript. The 51 non-apartment cells are not
-# included in the usable floor area.
 N_GRIDS_OUTSIDE_APARTMENT = 51
 APARTMENT_AREA_M2 = 100.0
 GRID_AREA_M2 = APARTMENT_AREA_M2 / (
     N_GRIDS - N_GRIDS_OUTSIDE_APARTMENT
 )
 
-# FEMA P-58 residential temporal multiplier. Peak population is matched to
-# the three-person case-study household so the comparison isolates spatial
-# allocation rather than population scaling.
 FEMA_TEMPORAL_MULTIPLIER = np.array([
     1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
     0.80, 0.60, 0.40, 0.20, 0.20, 0.20,
@@ -119,9 +92,6 @@ FEMA_TEMPORAL_MULTIPLIER = np.array([
 FEMA_EXPECTED_OCCUPANTS = FEMA_TEMPORAL_MULTIPLIER * N_OCCUPANTS
 FEMA_OCCUPANT_DENSITY = FEMA_EXPECTED_OCCUPANTS / APARTMENT_AREA_M2
 
-# Accessible, print-friendly palette. Rooms retain the same color in every
-# figure. Comparisons also use line style, so they remain interpretable in
-# grayscale.
 ROOM_COLORS = {
     "Living Room": "#0072B2",
     "Home Office": "#56B4E9",
@@ -144,9 +114,6 @@ ACTIVITY_COLORS = {
     "sleepc": "#332288",
 }
 
-# Component colors follow the hue of their assigned room. Components sharing
-# a room use related shades so they remain distinguishable in supplementary
-# component-disaggregation plots without changing room identity.
 COMPONENT_COLORS = {
     "LampLV": "#56A6D8",
     "WardrobeLV": ROOM_COLORS["Living Room"],
@@ -166,8 +133,7 @@ LOCALIZED_COLOR = "#8C564B"
 FEMA_COLOR = "#9E9E9E"
 AREA_PROPORTIONAL_COLOR = "#7FAED3"
 UNMITIGATED_COLOR = LOCALIZED_COLOR
-# Mitigation scenarios use the same room colors as the room- and
-# component-level plots: purple for bedrooms and blue for the living room.
+
 BEDROOM_MITIGATION_COLOR = ROOM_COLORS["Bedroom 2"]
 LIVING_MITIGATION_COLOR = ROOM_COLORS["Living Room"]
 
@@ -556,13 +522,7 @@ DAMAGE_PROBABILITIES = {
     "table": 0.500,
 }
 
-# Component- and hazardous-damage-state-specific injury potentials,
-# h_(c,j) = P(injury event | exposure, DS_c = hazardous state).
-#
-# The case-study upper-bound assumption is recovered by leaving every value
-# equal to 1.0. Replace individual entries with calibrated values in [0, 1]
-# when component-specific evidence becomes available. The no-damage value is
-# always assigned as zero automatically by ``assign_injury_potentials``.
+
 COMPONENT_INJURY_POTENTIALS = {
     "LampLV": 1.0,
     "LampHO": 1.0,
@@ -811,9 +771,6 @@ def calculate_results():
     total_p58_exposure = sum(component_p58_exposure.values())
     total_p58_injury = sum(component_p58_injury.values())
 
-    # Distinct occupants exposed to at least one component. This implements
-    # the independence approximation stated in the manuscript for N_E; it is
-    # intentionally separate from the additive event total T.
     pi_i_E, expected_N_E = (
         get_unique_exposed_occupants(component_marginal_exposure)
     )
@@ -827,17 +784,10 @@ def calculate_results():
                 f"{name}: marginal probabilities do not reproduce E[T_c]."
             )
 
-    # FEMA P-58 N_E uses the same complement-of-none combination as the
-    # manuscript model. Only the location term changes: occupant-specific
-    # grid probabilities are replaced by uniform footprint-area fractions.
     r_c_fema, pi_E_fema, expected_N_E_fema = (
         get_fema_unique_exposed_occupants(COMPONENTS)
     )
 
-    # Expected fraction of occupants present who are exposed to at least one
-    # component. The proposed model is normalized by its activity-based indoor
-    # population, sum_i[1-q_i,exit(t)]. The FEMA curve is normalized by the
-    # corresponding FEMA P-58 time-varying expected population.
     expected_N_E_per_occupant_present = safe_divide(
         expected_N_E, expected_indoor_occupants
     )
@@ -853,8 +803,6 @@ def calculate_results():
                 f"{label} unique-exposure fraction must lie in [0, 1]."
             )
 
-    # Injury is conditional on exposure and every h_(c,j) lies in [0, 1].
-    # Therefore, expected injury events cannot exceed expected exposure events.
     if np.any(total_injury > total_exposure + 1e-12):
         raise ValueError(
             "Expected injury events cannot exceed expected exposure events."
@@ -901,10 +849,6 @@ def calculate_results():
         for room, values in room_exposure.items()
     }
 
-    # Controlled location comparison used in the retained manuscript figure.
-    # Both cases use the same fragility and the same 20-cell (5.80 m2) impact
-    # area; only the footprint location changes. This prevents component size
-    # from being confounded with room location.
     location_components = {
         "living_room": binary_component(
             "Living-room shelf", "wardrobe", "Living Room",
@@ -1764,40 +1708,6 @@ def plot_location_and_room_snapshot_separate(results):
     upper = max(activity_values + fema_values) * 1.30
     ax.set_ylim(0.0, max(upper, 0.05))
     save_figure(fig, MAIN_FIGURE_DIR, "espExpRateH")
-
-
-# def plot_room_exposure(results, figure_size=None):
-#     """Retained room-level disaggregation of total expected exposure."""
-#     fig, ax = plt.subplots(
-#         figsize=get_full_width_figure_size(figure_size),
-#         constrained_layout=True,
-#     )
-#     for room in ROOM_ORDER:
-#         values = results["expected_T_room"][room]
-#         if np.max(values) <= 1e-12:
-#             continue
-#         add_smoothed_line(
-#             ax, values, room, ROOM_COLORS[room], linewidth=1.7
-#         )
-        
-
-
-#     add_smoothed_line(
-#         ax, results["expected_T"], "Household total", "0.20",
-#         linestyle="--", linewidth=1.5, zorder=2,
-#     )
-#     apply_time_axis(ax)
-#     ax.set_ylim(-0.10,2.2)
-#     ax.set_ylabel(r"$\mathbb{E}[T\mid IM]$")
-#     ax.legend(
-#         frameon=False,
-#         ncol=3,
-#         loc="upper right",
-#         columnspacing=1.0,
-#         handlelength=1.6,
-#         handletextpad=0.45,
-#     )
-#     save_figure(fig, MAIN_FIGURE_DIR, "timeDisagregRoom")
 
 
 def plot_room_exposure(results, figure_size=None, 
