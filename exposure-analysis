@@ -1,0 +1,2336 @@
+# %% Imports
+
+from pathlib import Path
+import copy
+import importlib.util
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.interpolate import pchip_interpolate
+
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+
+
+# =============================================================================
+# USER SETTINGS
+# =============================================================================
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+HAR_PROCESSOR_PATH = SCRIPT_DIR / "har_activity_probabilities_final.py"
+
+# True implements the manuscript assumption that the recorded activity states
+# are collectively exhaustive. False retains observed recording coverage.
+USE_NORMALIZED_ACTIVITY_PROFILES = True
+
+TARGET_HOUR = 15
+SMOOTH_CURVES = True
+
+# Figures can be generated all at once or selected by analysis name.
+#
+# Use ``"all"`` to generate every main-manuscript and supplement figure.
+# Use a set such as ``{"unique_exposed", "injury", "mitigation"}`` to
+# generate only those analyses. Use ``set()`` to generate no figures.
+# The complete list of valid names is defined in VALID_FIGURE_SELECTIONS
+# below and is printed at the end of a successful run.
+FIGURES_TO_GENERATE = "all"
+
+# This setting only controls whether generated figures open interactively.
+# Figures selected above are still saved when this value is False.
+SHOW_FIGURES = True
+SAVE_FORMATS = ("png", "pdf", "svg")
+PNG_DPI = 600
+
+# Shared dimensions for figures intended to occupy the full manuscript width.
+# Every full-width plotting function also accepts ``figure_size=...`` so one
+# figure can override this default without changing the others.
+FULL_WIDTH_FIGURE_SIZE = (6.6, 2.3)
+
+RESULTS_SUFFIX = "normalized" if USE_NORMALIZED_ACTIVITY_PROFILES else "observed"
+# This derived script writes to its own folders so running it does not replace
+# the tables or figures produced by the preserved source version.
+VERSION_TAG = "component_injury_potential"
+RESULTS_DIR = SCRIPT_DIR / (
+    f"exposure_same_method_results_{RESULTS_SUFFIX}_{VERSION_TAG}"
+)
+FIGURE_DIR = SCRIPT_DIR / (
+    f"exposure_same_method_figures_{RESULTS_SUFFIX}_{VERSION_TAG}"
+)
+MAIN_FIGURE_DIR = FIGURE_DIR / "main_manuscript"
+SUPPLEMENT_FIGURE_DIR = FIGURE_DIR / "supplement_backup"
+
+# Keys used by FIGURES_TO_GENERATE. The ``location_room_separate`` selection
+# exports both separate panels: timeLocExpRooms and espExpRateH.
+VALID_FIGURE_SELECTIONS = {
+    # Main-manuscript figures
+    "unique_exposed",
+    "unique_exposed_normalized",
+    "unique_exposed_with_population",
+    "location_room_combined",
+    "location_room_separate",
+    "room_exposure",
+    "exposure_rate",
+    "injury",
+    "mitigation",
+    "activity_snapshot",
+    # Supplement/backup figures
+    "total_exposure",
+    "component_exposure",
+    "component_exposure_rate",
+    "room_injury",
+    "room_exposure_rate",
+    "mitigation_exposure",
+}
+
+
+# =============================================================================
+# MODEL DIMENSIONS AND DISPLAY SETTINGS
+# =============================================================================
+
+NGX, NGY = 22, 18
+N_GRIDS = NGX * NGY
+N_OCCUPANTS = 3
+N_ACTIVITIES = 10
+N_HOURS = 24
+HOURS = np.arange(N_HOURS, dtype=float)
+# Plotting-only time axis. The endpoint at t=24 repeats the t=0 value so
+# hourly profiles are displayed as a complete daily cycle. Model calculations
+# and saved hourly tables remain defined for the original 24 hours (0--23).
+PLOT_HOURS = np.arange(N_HOURS + 1, dtype=float)
+
+# Apartment area used in the manuscript. The 51 non-apartment cells are not
+# included in the usable floor area.
+N_GRIDS_OUTSIDE_APARTMENT = 51
+APARTMENT_AREA_M2 = 100.0
+GRID_AREA_M2 = APARTMENT_AREA_M2 / (
+    N_GRIDS - N_GRIDS_OUTSIDE_APARTMENT
+)
+
+# FEMA P-58 residential temporal multiplier. Peak population is matched to
+# the three-person case-study household so the comparison isolates spatial
+# allocation rather than population scaling.
+FEMA_TEMPORAL_MULTIPLIER = np.array([
+    1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
+    0.80, 0.60, 0.40, 0.20, 0.20, 0.20,
+    0.20, 0.20, 0.25, 0.30, 0.35, 0.50,
+    0.67, 0.84, 1.00, 1.00, 1.00, 1.00,
+])
+FEMA_EXPECTED_OCCUPANTS = FEMA_TEMPORAL_MULTIPLIER * N_OCCUPANTS
+FEMA_OCCUPANT_DENSITY = FEMA_EXPECTED_OCCUPANTS / APARTMENT_AREA_M2
+
+# Accessible, print-friendly palette. Rooms retain the same color in every
+# figure. Comparisons also use line style, so they remain interpretable in
+# grayscale.
+ROOM_COLORS = {
+    "Living Room": "#0072B2",
+    "Home Office": "#56B4E9",
+    "Bedroom 1": "#CC79A7",
+    "Bedroom 2": "#AA4499",
+    "Restroom": "#009E73",
+    "Kitchen": "#E69F00",
+    "Hallway": "#666666",
+}
+ACTIVITY_COLORS = {
+    "toileting": "#009E73",
+    "resting": "#0072B2",
+    "exit": "#999999",
+    "cooking": "#D55E00",
+    "shower": "#33BBEE",
+    "pc": "#AA4499",
+    "kitchen": "#E69F00",
+    "sleepa": "#CC79A7",
+    "sleepb": "#882255",
+    "sleepc": "#332288",
+}
+
+# Component colors follow the hue of their assigned room. Components sharing
+# a room use related shades so they remain distinguishable in supplementary
+# component-disaggregation plots without changing room identity.
+COMPONENT_COLORS = {
+    "LampLV": "#56A6D8",
+    "WardrobeLV": ROOM_COLORS["Living Room"],
+    "LampHO": ROOM_COLORS["Home Office"],
+    "LampBD1": "#E6A4C7",
+    "WardrobeBD1": ROOM_COLORS["Bedroom 1"],
+    "LampBD2": "#CC75C0",
+    "WardrobeBD2": ROOM_COLORS["Bedroom 2"],
+    "CabinetBT": ROOM_COLORS["Restroom"],
+    "Glass": "#56B4A4",
+    "CabinetKT": ROOM_COLORS["Kitchen"],
+    "Table": "#D55E00",
+    "DoorHW": ROOM_COLORS["Hallway"],
+}
+
+LOCALIZED_COLOR = "#8C564B"
+FEMA_COLOR = "#9E9E9E"
+AREA_PROPORTIONAL_COLOR = "#7FAED3"
+UNMITIGATED_COLOR = LOCALIZED_COLOR
+# Mitigation scenarios use the same room colors as the room- and
+# component-level plots: purple for bedrooms and blue for the living room.
+BEDROOM_MITIGATION_COLOR = ROOM_COLORS["Bedroom 2"]
+LIVING_MITIGATION_COLOR = ROOM_COLORS["Living Room"]
+
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+
+def load_har_processor(processor_path):
+    """Import the corrected HAR processor located beside this script."""
+    if not processor_path.exists():
+        raise FileNotFoundError(
+            "Final HAR processor not found. Expected:\n"
+            f"{processor_path}"
+        )
+    specification = importlib.util.spec_from_file_location(
+        "final_har_processor", processor_path
+    )
+    processor = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(processor)
+    return processor
+
+
+def load_activity_probabilities(use_normalized):
+    """Process raw HAR intervals and return the selected probability set."""
+    processor = load_har_processor(HAR_PROCESSOR_PATH)
+    hourly_minutes, file_available, split_records, measurement_days = (
+        processor.read_har_data(processor.ROOT_PATH)
+    )
+    processor.validate_hourly_results(hourly_minutes, file_available)
+    observed, days_per_occupant = (
+        processor.get_individual_activity_probabilities(
+            hourly_minutes, file_available
+        )
+    )
+    normalized, observed_coverage = (
+        processor.normalize_activity_probabilities(observed)
+    )
+    probabilities = normalized if use_normalized else observed
+
+    if probabilities.shape != (N_HOURS, N_ACTIVITIES, N_OCCUPANTS):
+        raise ValueError(f"Unexpected HAR array shape: {probabilities.shape}")
+    if np.any((probabilities < -1e-12) | (probabilities > 1.0 + 1e-12)):
+        raise ValueError("HAR activity probabilities must lie in [0, 1].")
+
+    probability_sums = np.sum(probabilities, axis=1)
+    if use_normalized and not np.allclose(probability_sums, 1.0):
+        raise ValueError(
+            "Normalized activity probabilities must sum to one for every "
+            "occupant-hour."
+        )
+    if not use_normalized and np.any(probability_sums > 1.0 + 1e-10):
+        raise ValueError("Observed activity coverage exceeds one.")
+
+    diagnostics = {
+        "processor": processor,
+        "file_available": file_available,
+        "split_records": split_records,
+        "measurement_days": measurement_days,
+        "days_per_occupant": days_per_occupant,
+        "observed_probabilities": observed,
+        "normalized_probabilities": normalized,
+        "observed_coverage": observed_coverage,
+    }
+    return probabilities, diagnostics
+
+
+def get_poisson_binomial_3(p1, p2, p3):
+    """Calculate P(T=0,1,2,3) for three independent Bernoulli trials."""
+    for occupant_id, probability in enumerate((p1, p2, p3), start=1):
+        if np.any((probability < -1e-12) | (probability > 1.0 + 1e-12)):
+            raise ValueError(
+                f"Occupant {occupant_id} has an invalid exposure probability."
+            )
+
+    q1, q2, q3 = 1.0 - p1, 1.0 - p2, 1.0 - p3
+    return {
+        0: q1 * q2 * q3,
+        1: p1 * q2 * q3 + q1 * p2 * q3 + q1 * q2 * p3,
+        2: p1 * p2 * q3 + p1 * q2 * p3 + q1 * p2 * p3,
+        3: p1 * p2 * p3,
+    }
+
+
+def get_spatial_density(activity_probabilities, activities_map, n_grids):
+    """Map hourly activity probabilities to grid-presence probabilities."""
+    weights = np.zeros((activity_probabilities.shape[1], n_grids))
+    expected_ids = set(range(1, activity_probabilities.shape[1] + 1))
+    if set(activities_map) != expected_ids:
+        raise ValueError(
+            "activities_map must contain every activity ID exactly once."
+        )
+
+    for activity_id, grids in activities_map.items():
+        if not grids:
+            continue
+        if len(grids) != len(set(grids)):
+            raise ValueError(
+                f"Activity {activity_id} contains duplicate grid cells."
+            )
+        grids_zero = np.asarray(grids, dtype=int) - 1
+        if np.any((grids_zero < 0) | (grids_zero >= n_grids)):
+            raise ValueError(
+                f"Activity {activity_id} contains an out-of-range grid cell."
+            )
+        weights[activity_id - 1, grids_zero] = 1.0 / len(grids)
+
+    return np.tensordot(activity_probabilities, weights, axes=([1], [0]))
+
+
+def expected_component_response(p_i_g, component):
+    """
+    Return damage-weighted exposure and injury-event expectations.
+
+    The injury potential h_(c,j) is a component and damage-state property
+    applied after occupant exposure; it is not assigned separately to each
+    occupant in the present formulation.
+    """
+    p_ds_given_im = np.asarray(component["p_ds_given_im"], dtype=float)
+    h_c_j = np.asarray(component["h_c_j"], dtype=float)
+    damage_footprints = component["damage_footprints"]
+
+    if (len(p_ds_given_im) != len(h_c_j)
+            or len(p_ds_given_im) != len(damage_footprints)):
+        raise ValueError(
+            f"{component['label']}: each damage state needs P(DS), "
+            "P(H|DS), and one footprint."
+        )
+    if not np.isclose(np.sum(p_ds_given_im), 1.0):
+        raise ValueError(
+            f"{component['label']}: P(DS|IM) sums to "
+            f"{np.sum(p_ds_given_im):.6f}."
+        )
+
+    exposure = np.zeros(N_HOURS)
+    injury_events = np.zeros(N_HOURS)
+    combined_distribution = {k: np.zeros(N_HOURS) for k in range(4)}
+
+    for ds_idx, p_ds_value in enumerate(p_ds_given_im):
+        grids = damage_footprints[ds_idx]
+        grids_zero = np.asarray(grids, dtype=int) - 1
+        p_i_impact = (
+            np.sum(p_i_g[:, :, grids_zero], axis=2)
+            if len(grids_zero)
+            else np.zeros((N_HOURS, N_OCCUPANTS))
+        )
+        distribution = get_poisson_binomial_3(
+            p_i_impact[:, 0], p_i_impact[:, 1], p_i_impact[:, 2]
+        )
+        # The expected count is the sum of the individual probabilities and
+        # does not require occupant exposures to be independent. The
+        # Poisson-binomial calculation above is retained only as the
+        # conditional distribution of T_c(ds) used for diagnostics.
+        expected_exposed_given_ds = np.sum(p_i_impact, axis=1)
+
+        exposure += p_ds_value * expected_exposed_given_ds
+        injury_events += (
+            p_ds_value * expected_exposed_given_ds * h_c_j[ds_idx]
+        )
+        for k in range(4):
+            combined_distribution[k] += p_ds_value * distribution[k]
+
+    if not np.allclose(sum(combined_distribution.values()), 1.0, atol=1e-10):
+        raise ValueError(
+            f"{component['label']}: exposure distribution does not sum to one."
+        )
+    return exposure, injury_events, combined_distribution
+
+
+def get_component_marginal_exposure(p_i_g, component):
+    """Return r_(i,c)(IM) for every evaluated hour and occupant.
+
+    The state-specific occupant probabilities are weighted by P(DS_c=ds).
+    Each row is a separate selected-hour evaluation of the manuscript model;
+    the returned array has shape ``(24 hours, N_OCCUPANTS)``.
+    """
+    marginal_exposure = np.zeros((N_HOURS, N_OCCUPANTS), dtype=float)
+
+    for ds_idx, p_ds_value in enumerate(component["p_ds_given_im"]):
+        grids = component["damage_footprints"][ds_idx]
+        if not grids or np.isclose(p_ds_value, 0.0):
+            continue
+
+        grids_zero = np.asarray(grids, dtype=int) - 1
+        p_i_given_ds = np.sum(
+            p_i_g[:, :, grids_zero], axis=2
+        )
+        marginal_exposure += p_ds_value * p_i_given_ds
+
+    if np.any((marginal_exposure < -1e-12)
+              | (marginal_exposure > 1.0 + 1e-12)):
+        raise ValueError(
+            f"{component['label']}: marginal occupant exposure must lie "
+            "in [0, 1]."
+        )
+    return np.clip(marginal_exposure, 0.0, 1.0)
+
+
+def get_unique_exposed_occupants(component_marginal_exposure):
+    """Calculate pi_i^E and E[N_E | IM] using the manuscript model.
+
+    For each occupant, exposure events associated with different components
+    are treated as conditionally independent given IM. The complement of
+    exposure to none of the components gives the probability of exposure to
+    at least one component.
+    """
+    exposure_stack = np.stack(
+        list(component_marginal_exposure.values()), axis=0
+    )
+    p_exposed_to_none = np.prod(1.0 - exposure_stack, axis=0)
+    p_exposed_to_any = 1.0 - p_exposed_to_none
+    expected_N_E = np.sum(p_exposed_to_any, axis=1)
+
+    if np.any((p_exposed_to_any < -1e-12)
+              | (p_exposed_to_any > 1.0 + 1e-12)):
+        raise ValueError("At-least-one exposure probabilities are invalid.")
+    if np.any(expected_N_E > N_OCCUPANTS + 1e-12):
+        raise ValueError("Expected N_E cannot exceed the household size.")
+
+    return p_exposed_to_any, expected_N_E
+
+
+def get_fema_unique_exposed_occupants(components):
+    """Calculate the FEMA P-58 N_E baseline with the manuscript method.
+
+    For each component, the localized footprint probability used by the
+    proposed model is replaced by its uniformly distributed counterpart,
+    A_c(ds_j) / A_apartment. Damage-state probabilities remain component
+    specific. The resulting marginal probabilities r_c(IM) are combined with
+    the same complement-of-none expression used for pi_i^E in the manuscript.
+
+    FEMA P-58 supplies an expected population rather than occupant-specific
+    schedules. Consequently, the at-least-one exposure probability for one
+    occupant present is multiplied by the hourly FEMA expected population.
+    """
+    r_c_fema = {}
+
+    for component_id, component in components.items():
+        marginal_probability = 0.0
+
+        for ds_idx, p_ds_value in enumerate(component["p_ds_given_im"]):
+            footprint_area_m2 = (
+                len(component["damage_footprints"][ds_idx]) * GRID_AREA_M2
+            )
+            location_probability = footprint_area_m2 / APARTMENT_AREA_M2
+            marginal_probability += p_ds_value * location_probability
+
+        if not 0.0 <= marginal_probability <= 1.0:
+            raise ValueError(
+                f"{component_id}: FEMA marginal exposure probability "
+                "must lie in [0, 1]."
+            )
+        r_c_fema[component_id] = marginal_probability
+
+    r_stack = np.asarray(list(r_c_fema.values()), dtype=float)
+    pi_E_fema = 1.0 - np.prod(1.0 - r_stack)
+    expected_N_E_fema = FEMA_EXPECTED_OCCUPANTS * pi_E_fema
+
+    if np.any(expected_N_E_fema > FEMA_EXPECTED_OCCUPANTS + 1e-12):
+        raise ValueError("FEMA E[N_E|IM] exceeds its expected population.")
+
+    return r_c_fema, float(pi_E_fema), expected_N_E_fema
+
+
+def safe_divide(numerator, denominator):
+    """Divide arrays while rejecting zero denominators."""
+    denominator = np.asarray(denominator, dtype=float)
+    if np.any(denominator <= 0.0):
+        raise ValueError("Cannot normalize by zero expected occupancy.")
+    return np.asarray(numerator, dtype=float) / denominator
+
+
+def get_full_width_figure_size(figure_size=None):
+    """Return a per-figure override or the shared full-width dimensions."""
+    if figure_size is None:
+        return FULL_WIDTH_FIGURE_SIZE
+    if len(figure_size) != 2 or min(figure_size) <= 0.0:
+        raise ValueError("figure_size must contain positive (width, height).")
+    return tuple(figure_size)
+
+
+def close_daily_cycle(values):
+    """Append the 00:00 value at t=24 for plotting a closed daily cycle."""
+    values = np.asarray(values, dtype=float)
+    if values.shape != (N_HOURS,):
+        raise ValueError(
+            f"Expected {N_HOURS} hourly values, received shape "
+            f"{values.shape}."
+        )
+    return np.concatenate([values, values[:1]])
+
+
+def smooth_values(values, number_points=481):
+    """PCHIP interpolation used only for drawing the closed daily cycle."""
+    closed_values = close_daily_cycle(values)
+    if not SMOOTH_CURVES:
+        return PLOT_HOURS.copy(), closed_values
+    dense_hours = np.linspace(0.0, 24.0, number_points)
+    dense_values = pchip_interpolate(
+        PLOT_HOURS, closed_values, dense_hours
+    )
+    return dense_hours, np.clip(dense_values, 0.0, None)
+
+
+def apply_time_axis(ax):
+    """Apply the shared 24-hour formatting."""
+    ax.set_xlim(0.0, 24.0)
+    ax.set_xticks([0, 4, 8, 12, 16, 20, 24])
+    ax.set_xticklabels(
+        ["00:00", "04:00", "08:00", "12:00", "16:00", "20:00", "00:00"]
+    )
+    ax.set_xlabel(r"Hour of day, $t$")
+    ax.tick_params(axis="both", direction="in", length=2.5, width=0.6)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+
+def add_smoothed_line(ax, values, label, color, linestyle="-",
+                      linewidth=1.6, zorder=3, alpha=1.0,
+                      show_hourly_points=False):
+    """Add one hourly series using the common visual treatment."""
+    plot_hours, plot_values = smooth_values(values)
+    ax.plot(
+        plot_hours, plot_values, label=label, color=color,
+        linestyle=linestyle, linewidth=linewidth, zorder=zorder,
+        alpha=alpha,
+    )
+    if show_hourly_points:
+        ax.plot(
+            PLOT_HOURS, close_daily_cycle(values),
+            linestyle="none", marker="o", markersize=2.2,
+            markerfacecolor=color, markeredgecolor="white",
+            markeredgewidth=0.35, color=color, zorder=zorder + 1,
+        )
+
+
+def save_figure(fig, output_dir, stem):
+    """Save publication and preview formats, then optionally show the plot."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for file_format in SAVE_FORMATS:
+        options = {"bbox_inches": "tight"}
+        if file_format.lower() == "png":
+            options["dpi"] = PNG_DPI
+        fig.savefig(
+            output_dir / f"{stem}.{file_format.lower()}", **options
+        )
+    if SHOW_FIGURES:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+# =============================================================================
+# ACTIVITY-TO-LOCATION MAPPING
+# =============================================================================
+
+# Activity IDs follow the HAR processor order:
+# toileting, resting, exit, cooking, shower, pc, kitchen,
+# sleepa, sleepb, sleepc.
+ACTIVITIES_MAP = {
+    1: [277, 278, 299, 300, 321, 322],
+    2: [49, 50, 51, 69, 70, 91, 92, 113, 114,
+        135, 136, 137, 138, 159, 160],
+    3: [],
+    4: [273, 274, 295, 296, 317, 318, 339, 340],
+    5: [343, 344, 365, 366, 387, 388],
+    6: [11, 12, 33, 34, 55, 56],
+    7: [271, 272, 293, 294, 315, 316, 337, 338, 359, 360, 361, 362],
+    8: [108, 109, 110, 130, 131, 132, 152, 153, 154],
+    9: [305, 306, 307, 308, 327, 328, 329, 330],
+    10: [327, 328, 329, 330, 349, 350, 351, 352],
+}
+
+
+# =============================================================================
+# COMPONENT CONFIGURATION
+# =============================================================================
+
+# Demand-integrated probabilities reported in the final case-study table.
+DAMAGE_PROBABILITIES = {
+    "lighting": 0.648,
+    "wardrobe": 0.653,
+    "cabinet": 0.799,
+    "door": 0.800,
+    "glass": 0.622,
+    "table": 0.500,
+}
+
+# Component- and hazardous-damage-state-specific injury potentials,
+# h_(c,j) = P(injury event | exposure, DS_c = hazardous state).
+#
+# The case-study upper-bound assumption is recovered by leaving every value
+# equal to 1.0. Replace individual entries with calibrated values in [0, 1]
+# when component-specific evidence becomes available. The no-damage value is
+# always assigned as zero automatically by ``assign_injury_potentials``.
+COMPONENT_INJURY_POTENTIALS = {
+    "LampLV": 1.0,
+    "LampHO": 1.0,
+    "LampBD1": 1.0,
+    "LampBD2": 1.0,
+    "WardrobeLV": 1.0,
+    "WardrobeBD1": 1.0,
+    "WardrobeBD2": 1.0,
+    "CabinetBT": 1.0,
+    "CabinetKT": 1.0,
+    "Glass": 1.0,
+    "DoorHW": 0.5,
+    "Table": 0.5,
+}
+
+
+def binary_component(
+        label, component_type, room, damage_grids,
+        injury_potential=1.0):
+    """Create a complete two-state component entry.
+
+    Inventory entries are subsequently updated from
+    COMPONENT_INJURY_POTENTIALS. The default keeps temporary comparison
+    components complete even when only their exposure result is retained.
+    """
+    p_damage = DAMAGE_PROBABILITIES[component_type]
+    injury_potential = float(injury_potential)
+    if not 0.0 <= injury_potential <= 1.0:
+        raise ValueError(
+            f"{label}: injury potential must be in [0, 1]; "
+            f"got {injury_potential}."
+        )
+    return {
+        "label": label,
+        "component_type": component_type,
+        "room": room,
+        # P(DS_c = ds_j | IM) in the manuscript.
+        "p_ds_given_im": [1.0 - p_damage, p_damage],
+        # Default two-state injury potential. Inventory values are replaced
+        # below by the component-specific user settings.
+        "h_c_j": [0.0, injury_potential],
+        # F_c(ds_j): cells in the damage footprint for each state.
+        "damage_footprints": {0: [], 1: list(damage_grids)},
+    }
+
+
+COMPONENTS = {
+    "LampLV": binary_component(
+        "Living-room light", "lighting", "Living Room",
+        [71, 72, 73, 93, 94, 95, 115, 116, 117],
+    ),
+    "LampHO": binary_component(
+        "Home-office light", "lighting", "Home Office",
+        [78, 79, 80, 100, 101, 102, 122, 123, 124],
+    ),
+    "LampBD1": binary_component(
+        "Bedroom-1 light", "lighting", "Bedroom 1",
+        [106, 107, 108, 128, 129, 130, 150, 151, 152],
+    ),
+    "LampBD2": binary_component(
+        "Bedroom-2 light", "lighting", "Bedroom 2",
+        [304, 305, 306, 326, 327, 328, 348, 349, 350],
+    ),
+    "WardrobeLV": binary_component(
+        "Living-room shelf", "wardrobe", "Living Room",
+        [71, 72, 73, 74, 75, 93, 94, 95, 96, 97,
+         115, 116, 117, 118, 119, 137, 138, 139, 140, 141],
+    ),
+    "WardrobeBD1": binary_component(
+        "Bedroom-1 wardrobe", "wardrobe", "Bedroom 1",
+        # [83, 84, 85, 86, 105, 106, 107, 108, 127, 128,
+        #  129, 130, 149, 150, 151, 152, 171, 172, 173, 174],
+        [82, 83, 84, 85, 86, 104, 105, 106, 107, 108, 126, 127, 128,
+         129, 130, 148, 149, 150, 151, 152, 170, 171, 172, 173, 174],
+    ),
+    "WardrobeBD2": binary_component(
+        "Bedroom-2 wardrobe", "wardrobe", "Bedroom 2",
+        [282, 283, 284, 285, 304, 305, 306, 307,
+         326, 327, 328, 329],
+    ),
+    "CabinetBT": binary_component(
+        "Bathroom upper cabinet", "cabinet", "Restroom",
+        # [299, 300, 321, 322],
+        [277, 278, 299, 300, 321, 322],        
+    ),
+    "CabinetKT": binary_component(
+        "Kitchen upper cabinet", "cabinet", "Kitchen",
+        [272, 273, 274, 275, 294, 295, 296, 297,
+         316, 317, 318, 319, 338, 339, 340, 341],
+    ),
+    "Glass": binary_component(
+        "Framed glass door", "glass", "Restroom",
+        [343, 344, 345, 365, 366, 367, 387, 388, 389],
+    ),
+    "DoorHW": binary_component(
+        "Wooden door", "door", "Hallway",
+        [201, 202, 203, 204, 223, 224, 225, 226],
+    ),
+    "Table": binary_component(
+        "Wooden table", "table", "Kitchen",
+        [270, 271, 272, 273, 292, 293, 294, 295,
+         314, 315, 316, 317, 336, 337, 338, 339],
+    ),
+}
+
+
+def assign_injury_potentials(components, injury_potentials):
+    """Attach [no-damage, hazardous-state] h_(c,j) values to components."""
+    component_names = set(components)
+    potential_names = set(injury_potentials)
+    if component_names != potential_names:
+        missing = sorted(component_names - potential_names)
+        extra = sorted(potential_names - component_names)
+        raise ValueError(
+            "COMPONENT_INJURY_POTENTIALS must contain exactly one value "
+            f"for every component. Missing={missing}; extra={extra}."
+        )
+
+    for component_name, component in components.items():
+        injury_potential = float(injury_potentials[component_name])
+        if not 0.0 <= injury_potential <= 1.0:
+            raise ValueError(
+                f"{component_name}: injury potential must be in [0, 1]; "
+                f"got {injury_potential}."
+            )
+        component["h_c_j"] = [0.0, injury_potential]
+
+
+assign_injury_potentials(COMPONENTS, COMPONENT_INJURY_POTENTIALS)
+
+ROOM_ORDER = (
+    "Living Room", "Home Office", "Bedroom 1", "Bedroom 2",
+    "Restroom", "Kitchen", "Hallway",
+)
+
+
+def validate_component_database(components):
+    """Validate probabilities, injury potentials, and footprint definitions."""
+    for name, component in components.items():
+        p_ds = np.asarray(component["p_ds_given_im"], dtype=float)
+        p_h = np.asarray(component["h_c_j"], dtype=float)
+        footprints = component["damage_footprints"]
+
+        if not np.isclose(np.sum(p_ds), 1.0):
+            raise ValueError(f"{name}: damage-state probabilities do not sum to one.")
+        if np.any((p_ds < 0.0) | (p_ds > 1.0)):
+            raise ValueError(f"{name}: invalid damage-state probability.")
+        if len(p_h) != len(p_ds):
+            raise ValueError(
+                f"{name}: each damage state requires one injury potential."
+            )
+        if np.any((p_h < 0.0) | (p_h > 1.0)):
+            raise ValueError(f"{name}: injury potentials must be in [0, 1].")
+        if not np.isclose(p_h[0], 0.0):
+            raise ValueError(f"{name}: no-damage injury potential must be zero.")
+        if footprints[0]:
+            raise ValueError(f"{name}: the no-damage footprint must be empty.")
+        damage_grids = footprints[1]
+        if not damage_grids:
+            raise ValueError(f"{name}: the hazardous footprint is empty.")
+        if len(damage_grids) != len(set(damage_grids)):
+            raise ValueError(f"{name}: duplicate cells inside its footprint.")
+        if min(damage_grids) < 1 or max(damage_grids) > N_GRIDS:
+            raise ValueError(f"{name}: footprint contains an invalid grid cell.")
+
+    # The previous LampBD1 entry contained both bedroom lamp areas, which
+    # duplicated LampBD2. Each lamp now has exactly one nine-cell footprint.
+    lamp_names = [name for name in components if name.startswith("Lamp")]
+    for name in lamp_names:
+        if len(components[name]["damage_footprints"][1]) != 9:
+            raise ValueError(f"{name}: each lamp must map to nine cells.")
+    for index, first_name in enumerate(lamp_names):
+        first = set(components[first_name]["damage_footprints"][1])
+        for second_name in lamp_names[index + 1:]:
+            second = set(components[second_name]["damage_footprints"][1])
+            if first & second:
+                raise ValueError(
+                    f"Lamp footprints overlap: {first_name} and {second_name}."
+                )
+
+
+# =============================================================================
+# MODEL COMPUTATION
+# =============================================================================
+
+def calculate_results():
+    """Run the activity-location, exposure, injury, and baseline calculations."""
+    validate_component_database(COMPONENTS)
+    q_i_a, har_diagnostics = load_activity_probabilities(
+        USE_NORMALIZED_ACTIVITY_PROFILES
+    )
+    processor = har_diagnostics["processor"]
+
+    p_i_g = get_spatial_density(
+        q_i_a, ACTIVITIES_MAP, N_GRIDS
+    )
+    expected_indoor_occupants = np.sum(p_i_g, axis=(1, 2))
+
+    exit_idx = processor.ACTIVITY_LIST.index("exit")
+    indoor_from_exit = np.sum(
+        np.sum(q_i_a, axis=1)
+        - q_i_a[:, exit_idx, :],
+        axis=1,
+    )
+    if not np.allclose(expected_indoor_occupants, indoor_from_exit):
+        raise ValueError(
+            "Spatial probability mass does not match indoor activity mass."
+        )
+
+    component_exposure = {}
+    component_injury = {}
+    component_distributions = {}
+    component_marginal_exposure = {}
+    component_p58_exposure = {}
+    component_p58_injury = {}
+
+    for name, component in COMPONENTS.items():
+        exposure, injury, distribution = expected_component_response(
+            p_i_g, component
+        )
+        component_exposure[name] = exposure
+        component_injury[name] = injury
+        component_distributions[name] = distribution
+        component_marginal_exposure[name] = (
+            get_component_marginal_exposure(p_i_g, component)
+        )
+
+        p58_exposure = np.zeros(N_HOURS)
+        p58_injury = np.zeros(N_HOURS)
+        for ds_idx, p_ds_value in enumerate(component["p_ds_given_im"]):
+            area = (
+                len(component["damage_footprints"][ds_idx]) * GRID_AREA_M2
+            )
+            p58_exposure += (
+                p_ds_value * FEMA_OCCUPANT_DENSITY * area
+            )
+            p58_injury += (
+                p_ds_value * FEMA_OCCUPANT_DENSITY * area
+                * component["h_c_j"][ds_idx]
+            )
+        component_p58_exposure[name] = p58_exposure
+        component_p58_injury[name] = p58_injury
+
+    total_exposure = sum(component_exposure.values())
+    total_injury = sum(component_injury.values())
+    total_p58_exposure = sum(component_p58_exposure.values())
+    total_p58_injury = sum(component_p58_injury.values())
+
+    # Distinct occupants exposed to at least one component. This implements
+    # the independence approximation stated in the manuscript for N_E; it is
+    # intentionally separate from the additive event total T.
+    pi_i_E, expected_N_E = (
+        get_unique_exposed_occupants(component_marginal_exposure)
+    )
+    for name in COMPONENTS:
+        if not np.allclose(
+            np.sum(component_marginal_exposure[name], axis=1),
+            component_exposure[name],
+            atol=1e-12,
+        ):
+            raise ValueError(
+                f"{name}: marginal probabilities do not reproduce E[T_c]."
+            )
+
+    # FEMA P-58 N_E uses the same complement-of-none combination as the
+    # manuscript model. Only the location term changes: occupant-specific
+    # grid probabilities are replaced by uniform footprint-area fractions.
+    r_c_fema, pi_E_fema, expected_N_E_fema = (
+        get_fema_unique_exposed_occupants(COMPONENTS)
+    )
+
+    # Expected fraction of occupants present who are exposed to at least one
+    # component. The proposed model is normalized by its activity-based indoor
+    # population, sum_i[1-q_i,exit(t)]. The FEMA curve is normalized by the
+    # corresponding FEMA P-58 time-varying expected population.
+    expected_N_E_per_occupant_present = safe_divide(
+        expected_N_E, expected_indoor_occupants
+    )
+    expected_N_E_fema_per_occupant_present = safe_divide(
+        expected_N_E_fema, FEMA_EXPECTED_OCCUPANTS
+    )
+    for label, values in {
+        "proposed": expected_N_E_per_occupant_present,
+        "FEMA P-58": expected_N_E_fema_per_occupant_present,
+    }.items():
+        if np.any((values < -1e-12) | (values > 1.0 + 1e-12)):
+            raise ValueError(
+                f"{label} unique-exposure fraction must lie in [0, 1]."
+            )
+
+    # Injury is conditional on exposure and every h_(c,j) lies in [0, 1].
+    # Therefore, expected injury events cannot exceed expected exposure events.
+    if np.any(total_injury > total_exposure + 1e-12):
+        raise ValueError(
+            "Expected injury events cannot exceed expected exposure events."
+        )
+    if np.any(total_p58_injury > total_p58_exposure + 1e-12):
+        raise ValueError(
+            "FEMA expected injury events cannot exceed exposure events."
+        )
+
+    room_components = {
+        room: [
+            name for name, component in COMPONENTS.items()
+            if component["room"] == room
+        ]
+        for room in ROOM_ORDER
+    }
+    mapped = [name for names in room_components.values() for name in names]
+    if set(mapped) != set(COMPONENTS) or len(mapped) != len(set(mapped)):
+        raise ValueError("Every component must be assigned to exactly one room.")
+
+    room_exposure = {
+        room: sum(component_exposure[name] for name in names)
+        for room, names in room_components.items()
+    }
+    room_injury = {
+        room: sum(component_injury[name] for name in names)
+        for room, names in room_components.items()
+    }
+    room_p58_exposure = {
+        room: sum(component_p58_exposure[name] for name in names)
+        for room, names in room_components.items()
+    }
+    room_p58_injury = {
+        room: sum(component_p58_injury[name] for name in names)
+        for room, names in room_components.items()
+    }
+
+    component_exposure_per_occupant = {
+        name: safe_divide(values, expected_indoor_occupants)
+        for name, values in component_exposure.items()
+    }
+    room_exposure_per_occupant = {
+        room: safe_divide(values, expected_indoor_occupants)
+        for room, values in room_exposure.items()
+    }
+
+    # Controlled location comparison used in the retained manuscript figure.
+    # Both cases use the same fragility and the same 20-cell (5.80 m2) impact
+    # area; only the footprint location changes. This prevents component size
+    # from being confounded with room location.
+    location_components = {
+        "living_room": binary_component(
+            "Living-room shelf", "wardrobe", "Living Room",
+            COMPONENTS["WardrobeLV"]["damage_footprints"][1],
+        ),
+        "bedroom": binary_component(
+            "Bedroom wardrobe", "wardrobe", "Bedroom 2",
+            [282, 283, 284, 285, 286,
+             304, 305, 306, 307, 308,
+             326, 327, 328, 329, 330,
+             348, 349, 350, 351, 352],
+        ),
+    }
+    location_exposure = {}
+    for location_name, component in location_components.items():
+        location_exposure[location_name], _, _ = expected_component_response(
+            p_i_g, component
+        )
+    location_area = (
+        len(location_components["bedroom"]["damage_footprints"][1])
+        * GRID_AREA_M2
+    )
+    location_p58_exposure = (
+        DAMAGE_PROBABILITIES["wardrobe"]
+        * FEMA_OCCUPANT_DENSITY
+        * location_area
+    )
+
+    results = {
+        "processor": processor,
+        # Canonical manuscript notation.
+        "q_i_a": q_i_a,
+        "p_i_g": p_i_g,
+        "r_i_c": component_marginal_exposure,
+        "expected_T_c": component_exposure,
+        "expected_I_c": component_injury,
+        "expected_T": total_exposure,
+        "expected_I": total_injury,
+        "expected_T_room": room_exposure,
+        "expected_I_room": room_injury,
+        "expected_T_c_per_occupant": component_exposure_per_occupant,
+        "expected_T_per_occupant": safe_divide(
+            total_exposure, expected_indoor_occupants
+        ),
+        "expected_T_fema": total_p58_exposure,
+        "expected_I_fema": total_p58_injury,
+        "expected_T_fema_per_occupant": safe_divide(
+            total_p58_exposure, FEMA_EXPECTED_OCCUPANTS
+        ),
+        # Descriptive aliases retained for compatibility with the earlier
+        # plotting functions and any existing Spyder workflow.
+        "activity_probabilities": q_i_a,
+        "har_diagnostics": har_diagnostics,
+        "p_occupant_grid": p_i_g,
+        "expected_indoor_occupants": expected_indoor_occupants,
+        "component_exposure": component_exposure,
+        "component_injury": component_injury,
+        "component_distributions": component_distributions,
+        "component_marginal_exposure": component_marginal_exposure,
+        "component_p58_exposure": component_p58_exposure,
+        "component_p58_injury": component_p58_injury,
+        "component_exposure_per_occupant": component_exposure_per_occupant,
+        "room_components": room_components,
+        "room_exposure": room_exposure,
+        "room_injury": room_injury,
+        "room_p58_exposure": room_p58_exposure,
+        "room_p58_injury": room_p58_injury,
+        "room_exposure_per_occupant": room_exposure_per_occupant,
+        "location_components": location_components,
+        "location_exposure": location_exposure,
+        "location_p58_exposure": location_p58_exposure,
+        "total_exposure": total_exposure,
+        "total_injury": total_injury,
+        "total_p58_exposure": total_p58_exposure,
+        "total_p58_injury": total_p58_injury,
+        # Manuscript notation: pi_i^E(IM), E[N_E|IM], and the corresponding
+        # FEMA P-58 quantities obtained with the same component combination.
+        "pi_i_E_given_IM": pi_i_E,
+        "expected_N_E_given_IM": expected_N_E,
+        "r_c_fema": r_c_fema,
+        "pi_E_fema": pi_E_fema,
+        "expected_N_E_fema_given_IM": expected_N_E_fema,
+        "expected_N_E_per_occupant_present_given_IM": (
+            expected_N_E_per_occupant_present
+        ),
+        "expected_N_E_fema_per_occupant_present_given_IM": (
+            expected_N_E_fema_per_occupant_present
+        ),
+        # Short aliases retained for compatibility with earlier revisions.
+        "pi_i_E": pi_i_E,
+        "expected_N_E": expected_N_E,
+        "expected_N_E_fema": expected_N_E_fema,
+        "exposure_per_occupant": safe_divide(
+            total_exposure, expected_indoor_occupants
+        ),
+        "p58_exposure_per_occupant": safe_divide(
+            total_p58_exposure, FEMA_EXPECTED_OCCUPANTS
+        ),
+    }
+    return results
+
+
+def compute_scenario(components, p_i_g, expected_indoor_occupants):
+    """Calculate total event curves for a modified component dictionary."""
+    exposure_total = np.zeros(N_HOURS)
+    injury_total = np.zeros(N_HOURS)
+    for component in components.values():
+        exposure, injury, _ = expected_component_response(
+            p_i_g, component
+        )
+        exposure_total += exposure
+        injury_total += injury
+    return {
+        "exposure": exposure_total,
+        "injury": injury_total,
+        "exposure_per_occupant": safe_divide(
+            exposure_total, expected_indoor_occupants
+        ),
+    }
+
+
+def apply_perfect_anchorage(components, component_names):
+    """Return an idealized scenario preventing the selected hazardous state."""
+    scenario = copy.deepcopy(components)
+    for name in component_names:
+        if name not in scenario:
+            raise KeyError(f"Unknown component: {name}")
+        scenario[name]["p_ds_given_im"] = [1.0, 0.0]
+    return scenario
+
+
+# =============================================================================
+# RESULTS TABLES
+# =============================================================================
+
+def dictionary_to_table(data_dictionary):
+    """Convert a dictionary of hourly arrays to a table with hour first."""
+    table = pd.DataFrame({"hour": np.arange(N_HOURS)})
+    for name, values in data_dictionary.items():
+        table[name] = values
+    return table
+
+
+def save_results_tables(results, scenarios):
+    """Save unsmoothed numerical results used by every figure."""
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    processor = results["processor"]
+
+    summary = pd.DataFrame({
+        "hour": np.arange(N_HOURS),
+        "har_expected_indoor_occupants": results[
+            "expected_indoor_occupants"
+        ],
+        "fema_expected_occupants": FEMA_EXPECTED_OCCUPANTS,
+        "expected_N_E_given_IM": results["expected_N_E_given_IM"],
+        "fema_expected_N_E_given_IM": results[
+            "expected_N_E_fema_given_IM"
+        ],
+        "expected_N_E_per_occupant_present": results[
+            "expected_N_E_per_occupant_present_given_IM"
+        ],
+        "fema_expected_N_E_per_occupant_present": results[
+            "expected_N_E_fema_per_occupant_present_given_IM"
+        ],
+        "expected_T_given_IM": results["expected_T"],
+        "expected_I_given_IM": results["expected_I"],
+        "exposure_events_per_occupant_present": results[
+            "exposure_per_occupant"
+        ],
+        "fema_expected_component_exposure_events": results[
+            "total_p58_exposure"
+        ],
+        "fema_expected_component_injury_events": results[
+            "total_p58_injury"
+        ],
+        "fema_exposure_events_per_occupant": results[
+            "p58_exposure_per_occupant"
+        ],
+        "bedroom_anchored_injury_events": scenarios[
+            "bedroom_anchored"
+        ]["injury"],
+        "living_room_anchored_injury_events": scenarios[
+            "living_anchored"
+        ]["injury"],
+    })
+    summary.to_csv(RESULTS_DIR / "hourly_summary.csv", index=False)
+
+    dictionary_to_table(results["expected_T_c"]).to_csv(
+        RESULTS_DIR / "component_exposure_events.csv", index=False
+    )
+    dictionary_to_table(results["expected_I_c"]).to_csv(
+        RESULTS_DIR / "component_injury_events.csv", index=False
+    )
+    dictionary_to_table(results["expected_T_room"]).to_csv(
+        RESULTS_DIR / "room_exposure_events.csv", index=False
+    )
+    dictionary_to_table(results["expected_I_room"]).to_csv(
+        RESULTS_DIR / "room_injury_events.csv", index=False
+    )
+
+    unique_by_occupant = pd.DataFrame({
+        "hour": np.arange(N_HOURS),
+        **{
+            f"occupant_{occupant_index + 1}_p_exposed_to_at_least_one":
+            results["pi_i_E_given_IM"][:, occupant_index]
+            for occupant_index in range(N_OCCUPANTS)
+        },
+    })
+    unique_by_occupant.to_csv(
+        RESULTS_DIR / "unique_exposure_by_occupant.csv", index=False
+    )
+
+    marginal_rows = []
+    for component_id, values in results[
+        "component_marginal_exposure"
+    ].items():
+        for hour in range(N_HOURS):
+            for occupant_index in range(N_OCCUPANTS):
+                marginal_rows.append({
+                    "hour": hour,
+                    "occupant": occupant_index + 1,
+                    "component_id": component_id,
+                    "marginal_exposure_probability": values[
+                        hour, occupant_index
+                    ],
+                })
+    pd.DataFrame(marginal_rows).to_csv(
+        RESULTS_DIR / "component_marginal_exposure_probabilities.csv",
+        index=False,
+    )
+
+    pd.DataFrame({
+        "component_id": list(results["r_c_fema"]),
+        "r_c_fema_given_IM": list(results["r_c_fema"].values()),
+    }).to_csv(
+        RESULTS_DIR / "fema_component_marginal_exposure.csv", index=False
+    )
+
+    indoor_activity_cells = set().union(
+        *(set(cells) for activity_id, cells in ACTIVITIES_MAP.items()
+          if activity_id != 3)
+    )
+    component_rows = []
+    overlap_rows = []
+    for name, component in COMPONENTS.items():
+        damage_cells = set(component["damage_footprints"][1])
+        exposure_values = results["expected_T_c"][name]
+        component_rows.append({
+            "component_id": name,
+            "component_label": component["label"],
+            "component_type": component["component_type"],
+            "room": component["room"],
+            "p_no_damage_given_im": component["p_ds_given_im"][0],
+            "p_hazardous_damage_given_im": component["p_ds_given_im"][1],
+            "h_c_j_no_damage": component["h_c_j"][0],
+            "h_c_j_hazardous_damage": component["h_c_j"][1],
+            "impact_cells": len(component["damage_footprints"][1]),
+            "impact_area_m2": (
+                len(component["damage_footprints"][1]) * GRID_AREA_M2
+            ),
+            "mapped_activity_overlap_cells": len(
+                damage_cells & indoor_activity_cells
+            ),
+            "maximum_expected_exposure_events": np.max(exposure_values),
+            "peak_hour": int(np.argmax(exposure_values)),
+            "impact_grid_ids": " ".join(
+                map(str, component["damage_footprints"][1])
+            ),
+        })
+        for activity_id, activity_cells in ACTIVITIES_MAP.items():
+            activity_name = processor.ACTIVITY_LIST[activity_id - 1]
+            common_cells = sorted(damage_cells & set(activity_cells))
+            overlap_rows.append({
+                "component_id": name,
+                "component_label": component["label"],
+                "assigned_room": component["room"],
+                "activity": activity_name,
+                "overlap_cells": len(common_cells),
+                "overlap_grid_ids": " ".join(map(str, common_cells)),
+            })
+    pd.DataFrame(component_rows).to_csv(
+        RESULTS_DIR / "component_configuration.csv", index=False
+    )
+    pd.DataFrame(overlap_rows).to_csv(
+        RESULTS_DIR / "component_activity_overlap.csv", index=False
+    )
+
+
+# =============================================================================
+# PUBLICATION FIGURES
+# =============================================================================
+
+def set_publication_style():
+    """Set one consistent journal style for all figures."""
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.serif": ["Times New Roman", "Times", "DejaVu Serif"],
+        "mathtext.fontset": "stix",
+        "font.size": 8.5,
+        "axes.labelsize": 11,
+        "xtick.labelsize": 9.5,
+        "ytick.labelsize": 10,
+        "legend.fontsize": 9.,
+        "axes.linewidth": 0.6,
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+    })
+
+
+def plot_unique_exposed_comparison(results, figure_size=None):
+    """Compare unique exposed occupants with the FEMA P-58 baseline."""
+    fig, ax = plt.subplots(
+        figsize=get_full_width_figure_size(figure_size),
+        constrained_layout=True,
+    )
+    add_smoothed_line(
+        ax,
+        results["expected_N_E_given_IM"],
+        "Proposed model",
+        LOCALIZED_COLOR,
+        linewidth=2.,
+        show_hourly_points=True,
+    )
+    add_smoothed_line(
+        ax,
+        results["expected_N_E_fema_given_IM"],
+        "FEMA P-58",
+        FEMA_COLOR,
+        linestyle="--",
+        linewidth=1.7,
+    )
+    apply_time_axis(ax)
+    ax.set_ylabel(
+        # r"Expected unique exposed occupants, "
+        r"$\mathbb{E}[N_E\mid IM]$"
+    )
+    ax.set_ylim(
+        0.0,
+        1.10 * max(
+            np.max(results["expected_N_E_given_IM"]),
+            np.max(results["expected_N_E_fema_given_IM"]),
+        ),
+    )
+    ax.legend(
+        frameon=False,
+        loc="upper right",
+        ncol=1,
+        columnspacing=1.0,
+        handlelength=1.7,
+        fontsize=10,
+    )
+    save_figure(fig, MAIN_FIGURE_DIR, "timeUniqueExposedOccupants")
+
+
+def plot_normalized_unique_exposed_comparison(results, figure_size=None):
+    """Compare unique exposure per expected occupant present."""
+    fig, ax = plt.subplots(
+        figsize=get_full_width_figure_size(figure_size),
+        constrained_layout=True,
+    )
+    add_smoothed_line(
+        ax,
+        results["expected_N_E_per_occupant_present_given_IM"],
+        "Proposed model",
+        LOCALIZED_COLOR,
+        linewidth=2.0,
+        show_hourly_points=True,
+    )
+    add_smoothed_line(
+        ax,
+        results["expected_N_E_fema_per_occupant_present_given_IM"],
+        "FEMA P-58",
+        FEMA_COLOR,
+        linestyle="--",
+        linewidth=1.7,
+    )
+    apply_time_axis(ax)
+    ax.set_ylabel(
+        r"$\mathbb{E}[N_E(t)\mid IM]\,/\,"
+        r"\mathbb{E}[N_{\mathrm{in}}(t)]$"
+    )
+    ax.set_ylim(0.0, 1.0)
+    ax.legend(
+        frameon=False,
+        loc="upper right",
+        ncol=1,
+        columnspacing=1.0,
+        handlelength=1.7,
+        fontsize=10,
+    )
+    save_figure(
+        fig,
+        MAIN_FIGURE_DIR,
+        "timeUniqueExposedOccupantsNormalizedByPresence",
+    )
+
+
+def plot_unique_exposure_with_population(results, figure_size=None,
+                                         legend_position="above", legend_ncol=2):
+    
+    """Show unique exposure together with each model's indoor population."""
+    fig, ax = plt.subplots(
+        figsize=get_full_width_figure_size(figure_size),
+        constrained_layout=True,
+    )
+
+    proposed_population = results["expected_indoor_occupants"]
+    fema_population = FEMA_EXPECTED_OCCUPANTS
+    proposed_hours, proposed_population_smooth = smooth_values(
+        proposed_population
+    )
+    fema_hours, fema_population_smooth = smooth_values(fema_population)
+    
+    proposed_exposure_hours, proposed_exposure_smooth = smooth_values(
+    results["expected_N_E_given_IM"]
+    )
+    
+    fema_exposure_hours, fema_exposure_smooth = smooth_values(
+        results["expected_N_E_fema_given_IM"]
+    )
+
+    # Light population envelopes provide context without competing with the
+    # darker exposure curves. These areas do not represent uncertainty.
+    
+    ax.fill_between(
+        proposed_hours,
+        0.0,
+        proposed_population_smooth,
+        color=LOCALIZED_COLOR,
+        alpha=0.09,
+        linewidth=0.0,
+        zorder=0,
+    )
+    
+    ax.fill_between(
+        fema_hours,
+        0.0,
+        fema_population_smooth,
+        color=FEMA_COLOR,
+        alpha=0.03,
+        linewidth=0.0,
+        zorder=0,
+    )
+
+    # Shading beneath the expected-exposure curves
+    ax.fill_between(
+        proposed_exposure_hours,
+        0.0,
+        proposed_exposure_smooth,
+        color=LOCALIZED_COLOR,
+        alpha=0.16,
+        linewidth=0.0,
+        zorder=1,
+    )
+    
+    ax.fill_between(
+        fema_exposure_hours,
+        0.0,
+        fema_exposure_smooth,
+        color=FEMA_COLOR,
+        alpha=0.15,
+        linewidth=0.0,
+        zorder=1,
+    )
+
+    # Companion curves: expected occupants present under each occupancy model.
+
+    # add_smoothed_line(
+    #     ax,
+    #     proposed_population,
+    #     "Occupants present | Proposed model",
+    #     LOCALIZED_COLOR,
+    #     linestyle=":",
+    #     linewidth=1.,
+    #     alpha=0.55,
+    #     zorder=1,
+    # )
+    
+    add_smoothed_line(
+        ax,
+        fema_population,
+        "Occupants present | FEMA P-58",
+        # FEMA_COLOR,
+        "0.5",
+        linestyle="--",
+        linewidth=0.3,
+        alpha=0.70,
+        zorder=1,
+    )
+
+    # Master curves: expected unique occupants exposed to at least one
+    # component. These remain visually dominant.
+    add_smoothed_line(
+        ax,
+        results["expected_N_E_given_IM"],
+        "Exposed occupants | Proposed model",
+        LOCALIZED_COLOR,
+        linewidth=1.0,
+        show_hourly_points=True,
+        zorder=3,
+    )
+    add_smoothed_line(
+        ax,
+        results["expected_N_E_fema_given_IM"],
+        "Exposed occupants | FEMA P-58",
+        # FEMA_COLOR,
+        "0.2",
+        linestyle="-",
+        linewidth=1.0,
+        show_hourly_points=True,
+        zorder=3,
+    )
+
+    apply_time_axis(ax)
+    ax.set_ylabel("Expected occupants")
+    ax.set_ylim(
+        0.0,
+        1.06 * max(
+            np.max(proposed_population),
+            np.max(fema_population),
+        ),
+    )
+    
+    legend_handles = [
+        Line2D(
+            [0], [0],
+            color=LOCALIZED_COLOR,
+            linewidth=2.0,
+            linestyle="-",
+            label=r"Exposed, $\mathbb{E}[N_E\mid IM]$ (Proposed model)",
+        ),
+        Patch(
+            facecolor=LOCALIZED_COLOR,
+            edgecolor="none",
+            alpha=0.12,
+            label=r"At home, $\mathbb{E}[N_{\mathrm{o}}]$ (Proposed model)",
+        ),
+        Line2D(
+            [0], [0],
+            # color=FEMA_COLOR,
+            color="0.2",
+            linewidth=1.7,
+            linestyle="-",
+            label=r"Exposed, $\mathbb{E}[N_E\mid IM]$ (FEMA P-58)",
+        ),
+        Patch(
+            facecolor=FEMA_COLOR,
+            edgecolor="none",
+            alpha=0.16,
+            label=r"At home, $N_{\mathrm{o}}$ (FEMA P-58)",
+        ),
+    ]
+    
+    legend_positions = {
+        "above": {
+            "loc": "lower center",
+            "bbox_to_anchor": (0.5, 1.02),
+        },
+        "below": {
+            "loc": "upper center",
+            "bbox_to_anchor": (0.5, -0.22),
+        },
+        "inside": {
+            "loc": "upper center",
+            "bbox_to_anchor": None,
+        },
+    }
+
+    if legend_position not in legend_positions:
+        raise ValueError(
+            "legend_position must be 'above', 'below', or 'inside'."
+        )
+
+    legend_settings = legend_positions[legend_position]
+
+    ax.legend(
+        handles=legend_handles,
+        frameon=False,
+        loc=legend_settings["loc"],
+        bbox_to_anchor=legend_settings["bbox_to_anchor"],
+        ncol=legend_ncol,
+        columnspacing=1.3,
+        handlelength=2.0,
+        fontsize=8.8,
+    )
+    
+    save_figure(
+        fig,
+        MAIN_FIGURE_DIR,
+        "timeUniqueExposedAndIndoorOccupants",
+    )
+
+
+def plot_location_and_room_snapshot(results, figure_size=None):
+    """Plot actual wardrobe/shelf exposures and the room snapshot."""
+    fig, axes = plt.subplots(
+        1,
+        2,
+        figsize=get_full_width_figure_size(figure_size),
+        gridspec_kw={"width_ratios": (1.12, 1.0)},
+        constrained_layout=True,
+    )
+
+    # Panel (a): actual component entries from the final inventory. Their
+    # footprint areas differ, so the FEMA P-58 estimates are shown as a range
+    # rather than as one area-independent reference curve.
+    ax = axes[0]
+    actual_components = (
+        ("WardrobeBD1", "Bedroom 1 wardrobe", ROOM_COLORS["Bedroom 1"]),
+        ("WardrobeBD2", "Bedroom 2 wardrobe", ROOM_COLORS["Bedroom 2"]),
+        ("WardrobeLV", "Living-room shelf", ROOM_COLORS["Living Room"]),
+    )
+
+    fema_component_curves = np.vstack([
+        close_daily_cycle(
+            results["component_p58_exposure"][component_name]
+        )
+        for component_name, _, _ in actual_components
+    ])
+    ax.fill_between(
+        PLOT_HOURS,
+        np.min(fema_component_curves, axis=0),
+        np.max(fema_component_curves, axis=0),
+        color=FEMA_COLOR,
+        alpha=0.27,
+        linewidth=0.0,
+        label="FEMA P-58 range",
+        zorder=1,
+    )
+
+    for component_name, label, color in actual_components:
+        add_smoothed_line(
+            ax,
+            results["expected_T_c"][component_name],
+            label,
+            color,
+            show_hourly_points=True,
+        )
+
+    apply_time_axis(ax)
+    ax.set_ylabel(r"Expected exposure events, $\mathbb{E}[T_c\mid IM]$")
+    ax.legend(
+        frameon=False,
+        loc="upper right",
+        ncol=2,
+        columnspacing=0.85,
+        handlelength=1.55,
+        handletextpad=0.45,
+        fontsize=7.0,
+    )
+    ax.text(0.01, 0.98, "(a)", transform=ax.transAxes,
+            ha="left", va="top", fontweight="bold")
+
+    # Panel (b): corrected room-level comparison at the selected hour.
+    ax = axes[1]
+    grouped_rooms = {
+        "Living\nroom": ["Living Room"],
+        "Home\noffice": ["Home Office"],
+        "Bedroom\n1": ["Bedroom 1"],
+        "Bedroom\n2": ["Bedroom 2"],
+        "Kitchen": ["Kitchen"],
+        "Restroom": ["Restroom"],
+    }
+    activity_values = []
+    fema_values = []
+    for rooms in grouped_rooms.values():
+        activity_exposure = sum(
+            results["expected_T_room"][room][TARGET_HOUR] for room in rooms
+        )
+        fema_exposure = sum(
+            results["room_p58_exposure"][room][TARGET_HOUR]
+            for room in rooms
+        )
+        activity_values.append(
+            activity_exposure
+            / results["expected_indoor_occupants"][TARGET_HOUR]
+        )
+        fema_values.append(
+            fema_exposure / FEMA_EXPECTED_OCCUPANTS[TARGET_HOUR]
+        )
+
+    positions = np.arange(len(grouped_rooms))
+    width = 0.36
+    bars_activity = ax.bar(
+        positions - width / 2, activity_values, width,
+        label="Activity-based", color=LOCALIZED_COLOR,
+    )
+    bars_fema = ax.bar(
+        positions + width / 2, fema_values, width,
+        label="Area-proportional", color=AREA_PROPORTIONAL_COLOR,
+    )
+    for bars in (bars_activity, bars_fema):
+        for bar in bars:
+            height = bar.get_height()
+            # Omit labels for zero-height bars; the absence of a visible bar
+            # already conveys a zero value without adding visual clutter.
+            if np.isclose(height, 0.0):
+                continue
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                height + 0.006,
+                f"{height:.2f}",
+                ha="center", va="bottom", fontsize=6.6,
+            )
+    ax.set_xticks(positions)
+    ax.set_xticklabels(grouped_rooms)
+    ax.set_ylabel(
+        r"Exposure events per occupant, "
+        rf"$t={TARGET_HOUR:02d}$:00"
+    )
+    ax.tick_params(axis="x", length=0)
+    ax.tick_params(axis="y", direction="in", length=2.5, width=0.6)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(
+        frameon=False,
+        loc="upper left",
+        fontsize=7.0,
+        handlelength=1.55,
+        handletextpad=0.45,
+    )
+    ax.text(0.01, 0.98, "(b)", transform=ax.transAxes,
+            ha="left", va="top", fontweight="bold")
+    upper = max(activity_values + fema_values) * 1.30
+    ax.set_ylim(0.0, max(upper, 0.05))
+
+    save_figure(fig, MAIN_FIGURE_DIR, "timeLocExpRooms_combined")
+    
+
+def plot_location_and_room_snapshot_separate(results):
+    """Export the two exposure panels as separate Overleaf-ready figures."""
+    actual_components = (
+        ("WardrobeBD1", "Bedroom 1 wardrobe", ROOM_COLORS["Bedroom 1"]),
+        ("WardrobeBD2", "Bedroom 2 wardrobe", ROOM_COLORS["Bedroom 2"]),
+        ("WardrobeLV", "Living-room shelf", ROOM_COLORS["Living Room"]),
+    )
+
+    # Separate panel (a): component-location exposure profiles.
+    fig, ax = plt.subplots(
+        figsize=(3.70, 2.55),
+        constrained_layout=True,
+    )
+    fema_component_curves = np.vstack([
+        close_daily_cycle(
+            results["component_p58_exposure"][component_name]
+        )
+        for component_name, _, _ in actual_components
+    ])
+    ax.fill_between(
+        PLOT_HOURS,
+        np.min(fema_component_curves, axis=0),
+        np.max(fema_component_curves, axis=0),
+        color=FEMA_COLOR,
+        alpha=0.27,
+        linewidth=0.0,
+        label="FEMA P-58 range",
+        zorder=1,
+    )
+    for component_name, label, color in actual_components:
+        add_smoothed_line(
+            ax,
+            results["expected_T_c"][component_name],
+            label,
+            color,
+            show_hourly_points=True,
+        )
+    apply_time_axis(ax)
+    ax.set_ylabel(r"Expected exposure events, $\mathbb{E}[T_c\mid IM]$")
+    ax.legend(
+        frameon=False,
+        loc="upper right",
+        ncol=2,
+        columnspacing=0.75,
+        handlelength=1.45,
+        handletextpad=0.40,
+        fontsize=6.6,
+    )
+    save_figure(fig, MAIN_FIGURE_DIR, "timeLocExpRooms")
+
+    # Separate panel (b): room comparison at the selected hour.
+    grouped_rooms = {
+        "Living\nroom": ["Living Room"],
+        "Home\noffice": ["Home Office"],
+        "Bedroom\n1": ["Bedroom 1"],
+        "Bedroom\n2": ["Bedroom 2"],
+        "Kitchen": ["Kitchen"],
+        "Restroom": ["Restroom"],
+    }
+    activity_values = []
+    fema_values = []
+    for rooms in grouped_rooms.values():
+        activity_exposure = sum(
+            results["expected_T_room"][room][TARGET_HOUR] for room in rooms
+        )
+        fema_exposure = sum(
+            results["room_p58_exposure"][room][TARGET_HOUR]
+            for room in rooms
+        )
+        activity_values.append(
+            activity_exposure
+            / results["expected_indoor_occupants"][TARGET_HOUR]
+        )
+        fema_values.append(
+            fema_exposure / FEMA_EXPECTED_OCCUPANTS[TARGET_HOUR]
+        )
+
+    fig, ax = plt.subplots(
+        figsize=(3.70, 2.55),
+        constrained_layout=True,
+    )
+    positions = np.arange(len(grouped_rooms))
+    width = 0.36
+    bars_activity = ax.bar(
+        positions - width / 2,
+        activity_values,
+        width,
+        label="Activity-based",
+        color=LOCALIZED_COLOR,
+    )
+    bars_fema = ax.bar(
+        positions + width / 2,
+        fema_values,
+        width,
+        label="Area-proportional",
+        color=AREA_PROPORTIONAL_COLOR,
+    )
+    for bars in (bars_activity, bars_fema):
+        for bar in bars:
+            height = bar.get_height()
+            if np.isclose(height, 0.0):
+                continue
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                height + 0.006,
+                f"{height:.2f}",
+                ha="center",
+                va="bottom",
+                fontsize=6.4,
+            )
+    ax.set_xticks(positions)
+    ax.set_xticklabels(grouped_rooms)
+    ax.set_ylabel(
+        r"Exposure events per occupant, "
+        rf"$t={TARGET_HOUR:02d}$:00"
+    )
+    ax.tick_params(axis="x", length=0)
+    ax.tick_params(axis="y", direction="in", length=2.5, width=0.6)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(
+        frameon=False,
+        loc="upper left",
+        fontsize=6.8,
+        handlelength=1.45,
+        handletextpad=0.40,
+    )
+    upper = max(activity_values + fema_values) * 1.30
+    ax.set_ylim(0.0, max(upper, 0.05))
+    save_figure(fig, MAIN_FIGURE_DIR, "espExpRateH")
+
+
+# def plot_room_exposure(results, figure_size=None):
+#     """Retained room-level disaggregation of total expected exposure."""
+#     fig, ax = plt.subplots(
+#         figsize=get_full_width_figure_size(figure_size),
+#         constrained_layout=True,
+#     )
+#     for room in ROOM_ORDER:
+#         values = results["expected_T_room"][room]
+#         if np.max(values) <= 1e-12:
+#             continue
+#         add_smoothed_line(
+#             ax, values, room, ROOM_COLORS[room], linewidth=1.7
+#         )
+        
+
+
+#     add_smoothed_line(
+#         ax, results["expected_T"], "Household total", "0.20",
+#         linestyle="--", linewidth=1.5, zorder=2,
+#     )
+#     apply_time_axis(ax)
+#     ax.set_ylim(-0.10,2.2)
+#     ax.set_ylabel(r"$\mathbb{E}[T\mid IM]$")
+#     ax.legend(
+#         frameon=False,
+#         ncol=3,
+#         loc="upper right",
+#         columnspacing=1.0,
+#         handlelength=1.6,
+#         handletextpad=0.45,
+#     )
+#     save_figure(fig, MAIN_FIGURE_DIR, "timeDisagregRoom")
+
+
+def plot_room_exposure(results, figure_size=None, 
+                       legend_position="inside", legend_ncol=3):
+    
+    """Retained room-level disaggregation of total expected exposure."""
+    fig, ax = plt.subplots(
+        figsize=get_full_width_figure_size(figure_size),
+        constrained_layout=True,
+    )
+
+    for room in ROOM_ORDER:
+        values = results["expected_T_room"][room]
+
+        if np.max(values) <= 1e-12:
+            continue
+
+        add_smoothed_line(
+            ax,
+            values,
+            room,
+            ROOM_COLORS[room],
+            linewidth=1.7,
+            zorder=3,
+        )
+
+    # Household-total series
+    total_values = results["expected_T"]
+
+    # Smooth the total using the same interpolation applied to its line
+    total_hours, total_smooth = smooth_values(total_values)
+
+    # Shade the area beneath the household total
+    # ax.fill_between(
+    #     total_hours,
+    #     0.0,
+    #     total_smooth,
+    #     color="0.10",
+    #     alpha=0.03,
+    #     linewidth=0.0,
+    #     zorder=0,
+    # )
+
+    # Dashed boundary of the household total
+    add_smoothed_line(
+        ax,
+        total_values,
+        "Household total",
+        "0.70",
+        linestyle="--",
+        linewidth=1.0,
+        zorder=4,
+    )
+
+    apply_time_axis(ax)
+    ax.set_ylim(-0.10, 2.2)
+    ax.set_ylabel(r"$\mathbb{E}[T\mid IM]$")
+
+    # Legend placement
+    legend_positions = {
+        "above": {
+            "loc": "lower center",
+            "bbox_to_anchor": (0.5, 1.02),
+        },
+        "below": {
+            "loc": "upper center",
+            "bbox_to_anchor": (0.5, -0.24),
+        },
+        "inside": {
+            "loc": "upper right",
+            "bbox_to_anchor": None,
+        },
+    }
+
+    if legend_position not in legend_positions:
+        raise ValueError(
+            "legend_position must be 'above', 'below', or 'inside'."
+        )
+
+    legend_settings = legend_positions[legend_position]
+
+    ax.legend(
+        frameon=False,
+        ncol=legend_ncol,
+        loc=legend_settings["loc"],
+        bbox_to_anchor=legend_settings["bbox_to_anchor"],
+        columnspacing=1.0,
+        handlelength=1.6,
+        handletextpad=0.45,
+    )
+    
+    save_figure(fig, MAIN_FIGURE_DIR, "timeDisagregRoom")
+
+def plot_summary_comparison(activity_values, fema_values, ylabel, stem,
+                            output_dir=MAIN_FIGURE_DIR,
+                            activity_label="Proposed model",
+                            show_day_periods=False,
+                            figure_size=None):
+    """Plot one activity-based total against its area-proportional baseline."""
+    fig, ax = plt.subplots(
+        figsize=get_full_width_figure_size(figure_size),
+        constrained_layout=True,
+    )
+
+    if show_day_periods:
+        day_periods = (
+            (0.0, 10.0, "#F4E6DC", "Overnight and morning"),
+            (10.0, 18.0, "#DDF0DF", "Midday and afternoon"),
+            (18.0, 24.0, "#EEE3F3", "Evening and night"),
+        )
+        for start, end, color, label in day_periods:
+            ax.axvspan(
+                start, end, color=color, alpha=0.55,
+                linewidth=0.0, zorder=0,
+            )
+            ax.text(
+                (start + end) / 2.0, 1.02, label,
+                transform=ax.get_xaxis_transform(),
+                ha="center", va="bottom", fontsize=9.,
+                fontweight="bold", color="0.35",
+            )
+        for boundary in (10.0, 18.0):
+            ax.axvline(
+                boundary, color="0.55", linestyle="--",
+                linewidth=0.7, alpha=0.8, zorder=1,
+            )
+
+    add_smoothed_line(
+        ax, activity_values, activity_label, LOCALIZED_COLOR,
+        show_hourly_points=True,
+        linewidth=2.5,
+    )
+    add_smoothed_line(
+        ax, fema_values, "FEMA P-58", FEMA_COLOR,
+        linestyle="--", linewidth=1.6,
+    )
+    apply_time_axis(ax)
+    ax.set_ylabel(ylabel)
+    ax.set_ylim(0.,2.05)
+    ax.legend(frameon=False, loc=1)
+    save_figure(fig, output_dir, stem)
+
+
+def plot_mitigation(results, scenarios, figure_size=None):
+    """Retained comparison of mitigation locations using injury-event totals."""
+    # This time-history panel is intentionally wider and shorter than the
+    # nearly square apartment-layout panel. In Overleaf, use a wider subfigure
+    # for this plot and a narrower one for the layout.
+    fig, ax = plt.subplots(
+        # figsize=get_full_width_figure_size(figure_size),
+        figsize=(4.,2.2),
+        constrained_layout=True,
+    )
+    add_smoothed_line(
+        ax, scenarios["bedroom_anchored"]["injury"],
+        "Bedroom wardrobes anchored", BEDROOM_MITIGATION_COLOR,
+    )
+    add_smoothed_line(
+        ax, scenarios["living_anchored"]["injury"],
+        "Living-room shelf anchored", LIVING_MITIGATION_COLOR,
+        linestyle="--",
+    )
+    add_smoothed_line(
+        ax, results["expected_I"], "Unmitigated", UNMITIGATED_COLOR,
+        show_hourly_points=True,
+    )
+    apply_time_axis(ax)
+    ax.set_ylim(-0.05,2.25)
+    ax.set_ylabel(
+        # r"Expected component-attributable injury events, "
+        r"$\mathbb{E}[I\mid IM]$"
+    )
+    ax.legend(
+        frameon=False,
+        loc="upper right",
+        bbox_to_anchor=(1.0, 1.01),
+        borderaxespad=0.0,
+        fontsize=8.5,
+        handlelength=1.55,
+        handletextpad=0.45,
+        ncol=1,
+    )
+    save_figure(fig, MAIN_FIGURE_DIR, "mitigationComparison")
+
+
+def plot_activity_snapshot(results, figure_size=None):
+    """Plot expected occupants by activity at the selected example hour."""
+    processor = results["processor"]
+    probabilities = results["activity_probabilities"]
+    expected_by_activity = np.sum(probabilities, axis=2)
+
+    indoor_activities = [
+        activity for activity in processor.ACTIVITY_LIST
+        if activity != "exit"
+        and np.max(expected_by_activity[
+            :, processor.ACTIVITY_LIST.index(activity)
+        ]) > 1e-12
+    ]
+    display_names = {
+        "toileting": "Toileting",
+        "resting": "Resting",
+        "cooking": "Cooking",
+        "shower": "Shower",
+        "pc": "Computer",
+        "kitchen": "Kitchen",
+        "sleepa": "Sleep A",
+        "sleepb": "Sleep B",
+        "sleepc": "Sleep C",
+    }
+    values = [
+        expected_by_activity[
+            TARGET_HOUR, processor.ACTIVITY_LIST.index(activity)
+        ]
+        for activity in indoor_activities
+    ]
+    colors = [ACTIVITY_COLORS[activity] for activity in indoor_activities]
+
+    fig, ax = plt.subplots(
+        figsize=get_full_width_figure_size(figure_size),
+        constrained_layout=True,
+    )
+    bars = ax.bar(
+        np.arange(len(indoor_activities)), values,
+        color=colors, width=0.66, edgecolor="white", linewidth=0.5,
+    )
+    for bar in bars:
+        if bar.get_height() > 0.01:
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 0.025,
+                f"{bar.get_height():.2f}",
+                ha="center", va="bottom", fontsize=7,
+            )
+    ax.set_xticks(np.arange(len(indoor_activities)))
+    ax.set_xticklabels(
+        [display_names[activity] for activity in indoor_activities],
+        rotation=25, ha="right",
+    )
+    ax.set_ylabel(
+        rf"Expected occupants, $\mathbb{{E}}[Q_a({TARGET_HOUR:02d}:00)]$"
+    )
+    ax.tick_params(axis="x", length=0)
+    ax.tick_params(axis="y", direction="in", length=2.5, width=0.6)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    exit_index = processor.ACTIVITY_LIST.index("exit")
+    expected_exit = np.sum(probabilities[TARGET_HOUR, exit_index, :])
+    expected_indoor = np.sum(values)
+    ax.text(
+        0.99, 0.97,
+        rf"$\sum_{{a\in\mathcal{{A}}_{{in}}}}"
+        rf"\mathbb{{E}}[Q_a(15)]={expected_indoor:.2f}$"
+        + "\n"
+        rf"$\mathbb{{E}}[Q_{{out}}(15)]={expected_exit:.2f}$",
+        transform=ax.transAxes, ha="right", va="top", fontsize=8,
+    )
+    ax.set_ylim(0.0, max(values) * 1.30 if values else 1.0)
+    save_figure(fig, MAIN_FIGURE_DIR, "activityPresence15")
+
+
+def plot_disaggregated(data_dictionary, total_values, ylabel, stem,
+                       color_dictionary=None, figure_size=None,
+                       legend_position="below", legend_ncol=4):
+    """Save a readable backup of component- or room-level hourly curves."""
+    fig, ax = plt.subplots(
+        figsize=get_full_width_figure_size(figure_size),
+        constrained_layout=True,
+    )
+    palette = list(plt.get_cmap("tab20").colors)
+    plotted = 0
+    for index, (name, values) in enumerate(data_dictionary.items()):
+        if np.max(values) <= 1e-12:
+            continue
+        color = (
+            color_dictionary[name]
+            if color_dictionary is not None and name in color_dictionary
+            else palette[index % len(palette)]
+        )
+        label = COMPONENTS[name]["label"] if name in COMPONENTS else name
+        add_smoothed_line(
+            ax, values, label, color, linewidth=1.25, alpha=0.90
+        )
+        plotted += 1
+    add_smoothed_line(
+        ax, total_values, "Household total", "0.5",
+        linestyle="--", linewidth=1.,
+    )
+    apply_time_axis(ax)
+    ax.set_ylabel(ylabel)
+    # ax.set_ylim(-0.05,2.2)
+    
+    # ax.legend(
+    #     frameon=False, ncol=4 if plotted > 7 else 3,
+    #     loc="upper center", bbox_to_anchor=(0.5, -0.25),
+    #     columnspacing=1.0,
+    # )
+    
+    # Legend placement
+    legend_positions = {
+        "above": {
+            "loc": "lower center",
+            "bbox_to_anchor": (0.5, 1.02),
+        },
+        "below": {
+            "loc": "upper center",
+            "bbox_to_anchor": (0.5, -0.24),
+        },
+        "inside": {
+            "loc": "upper right",
+            "bbox_to_anchor": None,
+        },
+    }
+
+    if legend_position not in legend_positions:
+        raise ValueError(
+            "legend_position must be 'above', 'below', or 'inside'."
+        )
+
+    legend_settings = legend_positions[legend_position]
+
+    ax.legend(
+        frameon=False,
+        ncol=legend_ncol,
+        loc=legend_settings["loc"],
+        bbox_to_anchor=legend_settings["bbox_to_anchor"],
+        columnspacing=1.0,
+        handlelength=1.6,
+        handletextpad=0.45,
+    )
+    
+    
+    save_figure(fig, SUPPLEMENT_FIGURE_DIR, stem)
+
+
+def get_selected_figure_names():
+    """Validate FIGURES_TO_GENERATE and return the selected analysis names."""
+    if FIGURES_TO_GENERATE == "all":
+        return set(VALID_FIGURE_SELECTIONS)
+    if isinstance(FIGURES_TO_GENERATE, str):
+        raise ValueError(
+            'FIGURES_TO_GENERATE must be "all", set(), or a collection of '
+            "valid figure names."
+        )
+
+    selected = set(FIGURES_TO_GENERATE)
+    unknown = selected - VALID_FIGURE_SELECTIONS
+    if unknown:
+        raise ValueError(
+            f"Unknown figure selections: {sorted(unknown)}. Valid names are: "
+            f"{sorted(VALID_FIGURE_SELECTIONS)}."
+        )
+    return selected
+
+
+def generate_figures(results, scenarios):
+    """Generate all or only the analyses selected by the user."""
+    selected = get_selected_figure_names()
+    if not selected:
+        print("Figure generation skipped: FIGURES_TO_GENERATE is empty.")
+        return selected
+
+    set_publication_style()
+
+    # Main-manuscript figures
+    if "unique_exposed" in selected:
+        plot_unique_exposed_comparison(results)
+    if "unique_exposed_normalized" in selected:
+        plot_normalized_unique_exposed_comparison(results)
+    if "unique_exposed_with_population" in selected:
+        plot_unique_exposure_with_population(results)
+    if "location_room_combined" in selected:
+        plot_location_and_room_snapshot(results)
+    if "location_room_separate" in selected:
+        plot_location_and_room_snapshot_separate(results)
+    if "room_exposure" in selected:
+        plot_room_exposure(results)
+    if "exposure_rate" in selected:
+        plot_summary_comparison(
+            results["expected_T_per_occupant"],
+            results["expected_T_fema_per_occupant"],
+            r"$\mathbb{E}[T\mid IM]\ /\ \mathbb{E}[N_{\mathrm{o}}]$",
+            "timeExpRateHouse",
+            show_day_periods=True,
+        )
+    if "injury" in selected:
+        plot_summary_comparison(
+            results["expected_I"],
+            results["expected_I_fema"],
+            r"$\mathbb{E}[I\mid IM]$",
+            "timeInjuryHouse",
+            activity_label="Proposed model",
+        )
+    if "mitigation" in selected:
+        plot_mitigation(results, scenarios)
+    if "activity_snapshot" in selected:
+        plot_activity_snapshot(results)
+
+    # Supplement/backup figures
+    if "total_exposure" in selected:
+        plot_summary_comparison(
+            results["expected_T"],
+            results["expected_T_fema"],
+            r"Expected exposure events, $\mathbb{E}[T\mid IM]$",
+            "timeExpHousehold",
+            output_dir=SUPPLEMENT_FIGURE_DIR,
+        )
+    if "component_exposure" in selected:
+        plot_disaggregated(
+            results["expected_T_c"], results["expected_T"],
+            r"$\mathbb{E}[T_c\mid IM]$",
+            "timeDisagregComp", COMPONENT_COLORS,
+        )
+    if "component_exposure_rate" in selected:
+        plot_disaggregated(
+            results["expected_T_c_per_occupant"],
+            results["expected_T_per_occupant"],
+            r"Exposure events per occupant present",
+            "timeDisagregCompRate", COMPONENT_COLORS,
+        )
+    if "room_injury" in selected:
+        plot_disaggregated(
+            results["expected_I_room"], results["expected_I"],
+            r"Expected injury events, $\mathbb{E}[I\mid IM]$",
+            "timeDisagregRoomInjury", ROOM_COLORS,
+        )
+    if "room_exposure_rate" in selected:
+        plot_disaggregated(
+            results["room_exposure_per_occupant"],
+            results["expected_T_per_occupant"],
+            r"Exposure events per occupant present",
+            "timeDisagregRoomRate", ROOM_COLORS,
+        )
+    if "mitigation_exposure" in selected:
+        plot_summary_comparison(
+            scenarios["bedroom_anchored"]["exposure"],
+            results["expected_T_fema"],
+            r"Expected exposure events, $\mathbb{E}[T\mid IM]$",
+            "mitigationExposureBedroomAnchored",
+            output_dir=SUPPLEMENT_FIGURE_DIR,
+        )
+
+    return selected
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+
+def main():
+    results = calculate_results()
+
+    bedroom_anchored_components = apply_perfect_anchorage(
+        COMPONENTS, ["WardrobeBD1", "WardrobeBD2"]
+    )
+    living_anchored_components = apply_perfect_anchorage(
+        COMPONENTS, ["WardrobeLV"]
+    )
+    scenarios = {
+        "bedroom_anchored": compute_scenario(
+            bedroom_anchored_components,
+            results["p_i_g"],
+            results["expected_indoor_occupants"],
+        ),
+        "living_anchored": compute_scenario(
+            living_anchored_components,
+            results["p_i_g"],
+            results["expected_indoor_occupants"],
+        ),
+    }
+
+    save_results_tables(results, scenarios)
+    selected_figures = generate_figures(results, scenarios)
+
+    processor = results["processor"]
+    exit_idx = processor.ACTIVITY_LIST.index("exit")
+    expected_exit_at_target = np.sum(
+        results["q_i_a"][TARGET_HOUR, exit_idx, :]
+    )
+    print("Final exposure analysis completed.")
+    print(f"HAR treatment: {RESULTS_SUFFIX}")
+    print(
+        f"At {TARGET_HOUR:02d}:00, expected occupants indoors = "
+        f"{results['expected_indoor_occupants'][TARGET_HOUR]:.3f}; "
+        f"expected occupants outside = {expected_exit_at_target:.3f}."
+    )
+    print("Hazardous-state component injury potentials:")
+    print(
+        "  " + ", ".join(
+            f"{name}={component['h_c_j'][1]:.3f}"
+            for name, component in COMPONENTS.items()
+        )
+    )
+    print(
+        "Injury/exposure consistency check: maximum E[I]-E[T] = "
+        f"{np.max(results['expected_I'] - results['expected_T']):.3e}"
+    )
+    print(
+        "Unique exposure: maximum activity-based E[N_E|IM] = "
+        f"{np.max(results['expected_N_E_given_IM']):.3f}; "
+        "maximum FEMA P-58 E[N_E|IM] = "
+        f"{np.max(results['expected_N_E_fema_given_IM']):.3f}."
+    )
+    print(
+        "Unique exposure per occupant present: maximum activity-based "
+        "E[N_E|IM]/E[N_in] = "
+        f"{np.max(results['expected_N_E_per_occupant_present_given_IM']):.3f}; "
+        "maximum FEMA P-58 E[N_E|IM]/E[N_in] = "
+        f"{np.max(results['expected_N_E_fema_per_occupant_present_given_IM']):.3f}."
+    )
+    print(
+        "FEMA P-58 at-least-one exposure probability for one occupant "
+        f"present = {results['pi_E_fema']:.6f}."
+    )
+    print(
+        "Lamp footprint sizes: "
+        + ", ".join(
+            f"{name}={len(COMPONENTS[name]['damage_footprints'][1])} cells"
+            for name in COMPONENTS if name.startswith("Lamp")
+        )
+    )
+    print(f"Tables saved in: {RESULTS_DIR}")
+    if selected_figures:
+        print(f"Figures saved in: {FIGURE_DIR}")
+        print("Figure analyses generated: " + ", ".join(sorted(selected_figures)))
+    print(
+        "Valid FIGURES_TO_GENERATE names: "
+        + ", ".join(sorted(VALID_FIGURE_SELECTIONS))
+    )
+
+    # Variables remain available in Spyder's Variable Explorer.
+    return results, scenarios
+
+
+if __name__ == "__main__":
+    exposure_results, mitigation_scenarios = main()
